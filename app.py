@@ -14,6 +14,8 @@ INDEXES={"NIFTY 50":"^NSEI","BANK NIFTY":"^NSEBANK","NIFTY IT":"^CNXIT","NIFTY N
 CORE=["RELIANCE","TCS","INFY","HDFCBANK","ICICIBANK","ITC","SBIN","LT","BHARTIARTL","AXISBANK","KOTAKBANK","HINDUNILVR","SUNPHARMA","BAJFINANCE","MARUTI","TATAMOTORS","TATASTEEL","WIPRO","ADANIENT","ONGC","NTPC","POWERGRID","COALINDIA","BEL","HAL","TRENT","ZOMATO","JIOFIN","DMART","ASIANPAINT","ULTRACEMCO","TITAN","M&M","JSWSTEEL","HCLTECH","TECHM","INDUSINDBK","BANKBARODA","PNB","IRCTC","DLF","VEDL","IOC","HINDALCO","GRASIM","CIPLA","DRREDDY","EICHERMOT","TVSMOTOR","PIDILITIND"]
 ALIAS={k:k+".NS" for k in CORE}
 CACHE={"universe":None,"universe_at":0}
+HISTORY_CACHE={}
+WATCHLIST_CACHE={"rows":None,"at":0}
 
 def ticker_for(raw):
     s=raw.strip().upper()
@@ -39,14 +41,20 @@ def get_universe():
 
 def history(symbol,period="1y",interval="1d"):
     ticker=ticker_for(symbol)
+    key=(ticker,period,interval)
+    cached=HISTORY_CACHE.get(key)
+    if cached and time.time()-cached[0]<300:return cached[1].copy()
     try:
         d=yf.download(ticker,period=period,interval=interval,auto_adjust=True,progress=False,threads=False)
         if d is None or d.empty: raise ValueError("The market-data provider returned no candles.")
         if isinstance(d.columns,pd.MultiIndex):d.columns=d.columns.get_level_values(0)
         d=d.dropna(subset=["Close"])
         if len(d)<25:raise ValueError("Not enough price history for reliable indicators.")
+        HISTORY_CACHE[key]=(time.time(),d.copy())
         return d
-    except Exception as e:raise HTTPException(502,"Market data unavailable: "+str(e)[:180])
+    except Exception as e:
+        if cached:return cached[1].copy()
+        raise HTTPException(502,"Market data unavailable: "+str(e)[:180])
 
 def enrich(d):
     d=d.copy();c=d.Close.astype(float);delta=c.diff()
@@ -76,6 +84,27 @@ def universe(q:str=""):
     vals=get_universe();q=q.strip().upper()
     filtered=[s for s in vals if q in s][:100] if q else vals
     return {"count":len(vals),"symbols":filtered,"universe":"Official Nifty 500 constituent list when available; otherwise curated liquid-symbol fallback","source":"Nifty Indices"}
+@app.get("/api/watchlist")
+def watchlist():
+    cached=WATCHLIST_CACHE.get("rows")
+    if cached and time.time()-WATCHLIST_CACHE["at"]<300:
+        return {"data":cached,"source":"Yahoo Finance via yfinance","note":"Cached daily market data; may be delayed."}
+    symbols=["NIFTY 50","BANK NIFTY","RELIANCE","TCS","INFY","HDFCBANK","ICICIBANK","SBIN","ITC","LT"]
+    tickers=[ticker_for(s) for s in symbols]
+    try:
+        data=yf.download(tickers,period="6mo",interval="1d",auto_adjust=True,progress=False,group_by="ticker",threads=False)
+        rows=[]
+        for s,t in zip(symbols,tickers):
+            try:
+                x=data[t].dropna(subset=["Close"]) if isinstance(data.columns,pd.MultiIndex) else data.dropna(subset=["Close"])
+                if len(x)>=55: rows.append(score_row(s,enrich(x)))
+            except Exception: continue
+        if not rows: raise ValueError("No usable candles returned by the market-data provider.")
+        WATCHLIST_CACHE.update(rows=rows,at=time.time())
+        return {"data":rows,"source":"Yahoo Finance via yfinance","note":"Batch-cached daily data; may be delayed."}
+    except Exception as e:
+        if cached:return {"data":cached,"source":"Cached Yahoo Finance data","note":"Provider is temporarily unavailable; showing the last cached result."}
+        raise HTTPException(502,"Watchlist data unavailable: "+str(e)[:150])
 @app.get("/api/quote")
 def quote(symbol:str=Query("RELIANCE"),period:str="1y"):
     d=enrich(history(symbol,period));return {**score_row(symbol.upper(),d),"history":[{"date":str(i.date()),"close":round(float(r.Close),2),"high":round(float(r.High),2),"low":round(float(r.Low),2),"volume":int(r.Volume) if pd.notna(r.Volume) else 0} for i,r in d.tail(180).iterrows()],"source":"Yahoo Finance via yfinance","feed_note":"Usually delayed daily data; not an exchange-certified real-time feed."}
